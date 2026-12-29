@@ -1,10 +1,12 @@
 import datetime
 import difflib
 import functools
+import hmac
 import io
 import json
 import math
 import re
+import time
 import uuid
 
 import openpyxl
@@ -65,6 +67,36 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+# ----------------- PASSWORD LOGIN (runs before any recipe is loaded) -----------------
+def require_login():
+    if st.session_state.get("_logged_in"):
+        return
+    try:
+        password = str(st.secrets.get("APP_PASSWORD", "") or "")
+    except Exception:
+        password = ""
+    st.markdown("## 🔐 Nova-AI Login")
+    if not password:
+        st.error("App ka password abhi set nahi hai, isliye app band hai.")
+        st.markdown("Streamlit Cloud par **Manage app → Settings → Secrets** kholein, neeche wali line daal kar "
+                    "apna password likhein aur Save karein:")
+        st.code('APP_PASSWORD = "apna-password-yahan"', language="toml")
+        st.stop()
+    with st.form("login_form"):
+        typed = st.text_input("Password", type="password", key="login_pw")
+        ok = st.form_submit_button("Login", type="primary")
+    if ok:
+        if hmac.compare_digest(typed.encode("utf-8"), password.encode("utf-8")):
+            st.session_state._logged_in = True
+            st.rerun()
+        time.sleep(1)  # slows down password guessing
+        st.error("Password galat hai.")
+    st.stop()
+
+
+require_login()
+
 RECIPE_COLS = ["Category", "Ingredient", "Item_Code", "Quantity_KG", "Rate_Per_KG"]
 GEMINI_MODEL = "gemini-2.5-flash"
 
@@ -80,7 +112,7 @@ def to_float(value, default=0.0):
 
 # Rows like "Baking temp", "Total pcs", "Total weight" are notes, not ingredients
 NON_ING_PAT = re.compile(
-    r"^\s*(total|sub\s*total|grand\s*total|sum\b|baking|bake\b|oven|temp(erature)?\b|time\b|yield"
+    r"^\s*(total|sub\s*total|grand\s*total|sum\b|baking(?!\s*(powder|soda))|bake\b|oven|temp(erature)?\b|time\b|yield"
     r"|weight\s*per|wt\.?\s*per|per\s*(pc|pcs|piece)|no\.?\s*of\s*(pcs|pieces)|pcs\b|pieces\b|nos\b"
     r"|remarks?\b|notes?\b|method\b|procedure\b|shelf\s*life|s\.?\s*no\b)", re.I)
 YIELD_PAT = re.compile(r"(total\s*(pcs|pieces|yield|nos)|yield|no\.?\s*of\s*(pcs|pieces)|pcs\s*per\s*batch)", re.I)
@@ -134,11 +166,27 @@ def apply_editor_changes(df, changes):
     return df.reset_index(drop=True)
 
 
-def new_entry(df, yield_pcs, sell_price=None):
+def clean_unit(unit):
+    return "kg" if str(unit or "").strip().lower() in ("kg", "kgs") else "pc"
+
+
+def clean_yield(value, unit):
+    """Pieces are whole numbers; a KG yield keeps its decimals (4.3 KG)."""
+    n = to_float(value, 0.0)
+    if clean_unit(unit) == "kg":
+        return round(n, 4) if n > 0 else 1.0
+    return max(int(n or 100), 1)
+
+
+def fmt_yield(value, unit):
+    return f"{value:,.3f}".rstrip("0").rstrip(".") + " KG" if clean_unit(unit) == "kg" else f"{int(value):,} Pcs"
+
+
+def new_entry(df, yield_pcs, sell_price=None, unit="pc"):
     sp = to_float(sell_price, None) if sell_price is not None else None
     df = normalize_recipe_df(df)
     df = df[~df["Ingredient"].map(is_non_ingredient)].reset_index(drop=True)
-    return {"df": df, "yield_pcs": max(int(to_float(yield_pcs, 100) or 100), 1),
+    return {"df": df, "yield_pcs": clean_yield(yield_pcs, unit), "unit": clean_unit(unit),
             "uid": uuid.uuid4().hex[:8], "sell_price": sp if sp and sp > 0 else None}
 
 
@@ -157,7 +205,7 @@ def state_to_json(book, price_df):
     return json.dumps({
         "app": "nova-ai-recipe-studio", "version": 2,
         "saved_on": datetime.datetime.now().strftime("%d-%m-%Y %H:%M"),
-        "recipes": [{"name": n, "yield_pcs": e.get("yield_pcs", 100), "sell_price": e.get("sell_price"),
+        "recipes": [{"name": n, "yield_pcs": e.get("yield_pcs", 100), "unit": clean_unit(e.get("unit")), "sell_price": e.get("sell_price"),
                      "rows": _records(normalize_recipe_df(e["df"]))} for n, e in book.items()],
         "custom_alias": st.session_state.get("custom_alias", {}),
         "price_list": {"columns": [str(c) for c in price_df.columns],
@@ -172,7 +220,7 @@ def json_to_state(text):
     for r in data.get("recipes", []):
         name = str(r.get("name", "")).strip().upper()
         if name:
-            book[name] = new_entry(pd.DataFrame(r.get("rows", [])), r.get("yield_pcs", 100), r.get("sell_price"))
+            book[name] = new_entry(pd.DataFrame(r.get("rows", [])), r.get("yield_pcs", 100), r.get("sell_price"), r.get("unit"))
     pl = data.get("price_list") or {}
     price_df = pd.DataFrame(pl.get("data", []), columns=pl.get("columns") or EMPTY_PRICE_DF.columns)
     alias = {str(k).lower(): str(v).lower() for k, v in (data.get("custom_alias") or {}).items()}
@@ -455,6 +503,10 @@ def _cell_text(v):
 
 def _is_header_row(cells):
     low = [c.lower() for c in cells if c]
+    if low and is_non_ingredient(low[0]) and "total" in low[0]:
+        return False  # "TOTAL INGREDIENT QUANTITY | gm" is a total line, not a header
+    if any(c in ("product name", "recipe name") for c in low):
+        return False  # a master list of many products, not one recipe
     has_ing = any("ingredient" in c or c in ("item", "items", "item name", "material", "raw material",
                                                  "description", "particulars") for c in low)
     has_qty = any(any(t in c for t in ("qty", "quantity", "weight", "wt", "gm", "gram", "kg")) for c in low)
@@ -479,7 +531,7 @@ def _first_number(cells, skip=0):
 
 
 def parse_recipe_excel(file_obj, sheet_name, price_lookup):
-    """Return a list of (title, ingredients_df, yield_pcs). One sheet may hold several recipes one below another."""
+    """Return a list of (title, ingredients_df, yield or None if not found, "pc" or "kg"). One sheet may hold several recipes one below another."""
     file_obj.seek(0)
     raw = pd.read_excel(file_obj, sheet_name=sheet_name, header=None)
     rows = [[_cell_text(v) for v in r] for r in raw.itertuples(index=False)]
@@ -488,7 +540,8 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
 
     headers = [i for i, r in enumerate(rows) if _is_header_row(r)]
     if not headers:
-        headers = [i for i, r in enumerate(rows) if any("ingredient" in c.lower() or "item" in c.lower() for c in r)][:1]
+        headers = [i for i, r in enumerate(rows) if any("ingredient" in c.lower() or "item" in c.lower() for c in r)
+                   and not any(c.lower() in ("product name", "recipe name") for c in r)][:1]
     if not headers:
         return []
 
@@ -499,7 +552,11 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
             texts = [c for c in rows[i] if c]
             if not texts:
                 continue
-            first = texts[0]
+            texts = [c for c in texts if to_float(c, None) is None and not YIELD_PAT.search(c)
+                     and c.lower() not in ("pc", "pcs", "kg")] or texts
+            if len(texts) >= 2 and re.fullmatch(r"[A-Z]*\d+[A-Z]?", texts[0].upper()):
+                texts = texts[1:]  # leading product code such as FGBK0281; the name is the next cell
+            first = re.sub(r"\s*\(RM CODES\)\s*$", "", texts[0], flags=re.I)
             if len(texts) <= 2 and to_float(first, None) is None and not is_non_ingredient(first) \
                     and not YIELD_PAT.search(first) and len(first) >= 3:
                 return i, re.sub(r"^\s*recipe\s*(name)?\s*[-:–]?\s*", "", first, flags=re.I).strip().upper()
@@ -510,7 +567,7 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
         floor = headers[k - 1] + 1 if k else 0
         titles.append(title_above(h, floor))
 
-    results = []
+    results, last_rate_c = [], None
     for k, h in enumerate(headers):
         hdr = [c.lower() for c in rows[h]]
 
@@ -527,6 +584,11 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
             qty_c = find(lambda c: "base" in c or "gm" in c or "kg" in c)
         unit_c = find(lambda c: c in ("unit", "units", "uom") or "uom" in c or c.startswith("unit"))
         cat_c = find(lambda c: "cat" in c or "section" in c)
+        code_c = find(lambda c: "code" in c)
+        rate_c = find(lambda c: c == "rate" or c.startswith(("rate/", "rate /", "rate per", "rate (")))
+        if rate_c is None and last_rate_c is not None and not (last_rate_c < len(hdr) and hdr[last_rate_c]):
+            rate_c = last_rate_c  # only the first table in the sheet has the RATE heading
+        last_rate_c = rate_c
         hdr_unit = rows[h][qty_c] if qty_c is not None else ""
         hdr_factor = 0.001 if re.search(r"\b(gm|gms|g|gram|grams|ml)\b|\(g\)", hdr_unit.lower()) else 1.0
 
@@ -535,7 +597,7 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
             next_title_row = titles[k + 1][0]
             stop = next_title_row if next_title_row is not None else headers[k + 1]
 
-        yield_pcs, cur_cat, items = None, "MIX", []
+        yield_pcs, yield_unit, cur_cat, items = None, "pc", "MIX", []
         for i in range(h + 1, stop):
             r = rows[i]
             texts = [c for c in r if c]
@@ -544,7 +606,9 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
             if YIELD_PAT.search(texts[0]):
                 y = _first_number(r, r.index(texts[0]) + 1) or to_float((re.findall(r"\d+", texts[0]) or [None])[-1], None)
                 if y and yield_pcs is None:
-                    yield_pcs = int(y)
+                    yield_unit = "kg" if re.search(r"\bkgs?\b", " ".join(texts), re.I) \
+                        and not re.search(r"pcs|pieces|nos", texts[0], re.I) else "pc"
+                    yield_pcs = clean_yield(y, yield_unit)
                 continue
             name = r[ing_c] if ing_c < len(r) else ""
             if not name or is_non_ingredient(name) or to_float(name, None) is not None:
@@ -560,23 +624,33 @@ def parse_recipe_excel(file_obj, sheet_name, price_lookup):
                 factor = hdr_factor
             cat = r[cat_c].upper() if (cat_c is not None and cat_c < len(r) and r[cat_c]) else cur_cat
             code, rate = match_rate_and_code(name, price_lookup)
+            if rate <= 0:  # not in the rate list: use the code and rate written in the recipe sheet itself
+                if code_c is not None and code_c < len(r) and r[code_c]:
+                    code = r[code_c]
+                if rate_c is not None and rate_c < len(r):
+                    rate = max(to_float(r[rate_c]), 0.0)
             items.append({"Category": cat, "Ingredient": name, "Item_Code": code,
-                          "Quantity_KG": round(qty * factor, 5), "Rate_Per_KG": rate})
+                          "Quantity_KG": round(qty * factor, 8), "Rate_Per_KG": rate})
 
         if yield_pcs is None:  # some sheets put the yield above the table
             t_row = titles[k][0] if titles[k][0] is not None else max(h - 6, 0)
             for i in range(t_row, h):
-                texts = [c for c in rows[i] if c]
-                if texts and YIELD_PAT.search(texts[0]):
-                    y = _first_number(rows[i], rows[i].index(texts[0]) + 1)
+                y_c = next((j for j, c in enumerate(rows[i]) if c and YIELD_PAT.search(c)), None)
+                if y_c is not None:
+                    y = _first_number(rows[i], y_c + 1)
+                    in_kg = any(c.lower() in ("kg", "kgs") for c in rows[i][y_c + 1:])
                     if y:
-                        yield_pcs = int(y)
+                        yield_unit = "kg" if in_kg else "pc"
+                        yield_pcs = clean_yield(y, yield_unit)
                         break
 
         if not items:
             continue
         title = titles[k][1] or (sheet_title if len(headers) == 1 else f"{sheet_title} - {k + 1}")
-        results.append((title, pd.DataFrame(items, columns=RECIPE_COLS), yield_pcs or 100))
+        used, base, n = {res[0] for res in results}, title, 2
+        while title in used:  # same product twice in one sheet: keep both
+            title, n = f"{base} ({n})", n + 1
+        results.append((title, pd.DataFrame(items, columns=RECIPE_COLS), yield_pcs, yield_unit))
     return results
 
 
@@ -657,7 +731,8 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
                   ("E11D48", "FFE4E6"), ("7C3AED", "EDE9FE")]
 
     # Clean every recipe once, so NaN never reaches the workbook
-    clean_book = {name.upper(): {"df": usable_rows(info["df"]), "yield_pcs": int(info.get("yield_pcs", 100) or 100)}
+    clean_book = {name.upper(): {"df": usable_rows(info["df"]), "unit": clean_unit(info.get("unit")),
+                                 "yield_pcs": clean_yield(info.get("yield_pcs", 100), info.get("unit"))}
                   for name, info in recipe_book.items()}
     recipe_names = list(clean_book.keys())
 
@@ -789,11 +864,12 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
 
     ws_sel.row_dimensions[7].height = 18
     ws_sel.row_dimensions[8].height = 26
+    unit_f = f'IFERROR(INDEX({SH_LK}!$C$2:$C${lk_end},MATCH($D$5,{SH_LK}!$A$2:$A${lk_end},0)),"PC")'
     kpi_defs = [
-        (2, 3, "BATCH YIELD (PCS)", f'=IFERROR(INDEX({SH_LK}!$B$2:$B${lk_end},MATCH($D$5,{SH_LK}!$A$2:$A${lk_end},0)),0)', "#,##0", kpi_styles[0]),
+        (2, 3, f'="BATCH YIELD ("&{unit_f}&")"', f'=IFERROR(INDEX({SH_LK}!$B$2:$B${lk_end},MATCH($D$5,{SH_LK}!$A$2:$A${lk_end},0)),0)', "#,##0.###", kpi_styles[0]),
         (4, 5, "BATCH WEIGHT (KG)", f"=F{tot_r}", "0.000", kpi_styles[1]),
         (6, 7, "TOTAL COST + OH (₹)", f"=H{tot_r}*(1+$J$5)", "₹#,##0.00", kpi_styles[2]),
-        (8, 8, "AUTO MRP / PC (₹)", "=IF(B8>0,(F8/B8)*$H$5,0)", "₹#,##0.00", kpi_styles[3]),
+        (8, 8, f'="AUTO MRP / "&{unit_f}&" (₹)"', "=IF(B8>0,(F8/B8)*$H$5,0)", "₹#,##0.00", kpi_styles[3]),
         (9, 10, "KILLORI / 100G (KCAL)", f"=IF(D8>0,J{tot_r}/(D8*10),0)", "0.0", kpi_styles[4]),
     ]
     for cs, ce, lbl, form, fmt, (hh, bh) in kpi_defs:
@@ -845,8 +921,8 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
     ws_port["B2"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws_port.row_dimensions[2].height = 32
 
-    p_hdrs = ["RANK", "RECIPE NAME", "YIELD (PCS)", "BATCH WT (KG)", "RM COST (₹)",
-              "TOTAL COST + OH (₹)", "COST / KG (₹)", "AUTO MRP / PC (₹)", "KILLORI / 100G"]
+    p_hdrs = ["RANK", "RECIPE NAME", "YIELD (PC / KG)", "BATCH WT (KG)", "RM COST (₹)",
+              "TOTAL COST + OH (₹)", "COST / KG BATCH WT (₹)", "AUTO MRP / PC OR KG (₹)", "KILLORI / 100G"]
     ws_port.row_dimensions[4].height = 26
     for idx_h, h in enumerate(p_hdrs):
         c = ws_port.cell(4, 2 + idx_h, h)
@@ -867,7 +943,7 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
 
         ws_port.cell(rr, 2, f"=RANK(H{rr},$H$5:$H${p_end})").alignment = Alignment(horizontal="center")
         ws_port.cell(rr, 3, r_name).font = f_bld
-        ws_port.cell(rr, 4, info["yield_pcs"]).number_format = "#,##0"
+        ws_port.cell(rr, 4, info["yield_pcs"]).number_format = '0.00" KG"' if info["unit"] == "kg" else '#,##0" PC"'
         ws_port.cell(rr, 5, round(tot_kg, 3)).number_format = "0.000"
         ws_port.cell(rr, 6, round(rm_c, 2)).number_format = "₹#,##0.00"
         ws_port.cell(rr, 7, f"=F{rr}*(1+{SH_VIEW}!$J$5)").number_format = "₹#,##0.00"
@@ -959,7 +1035,7 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
     ws_db = wb.create_sheet(title="4_Recipe_Master_DB")
     ws_db.sheet_properties.tabColor = "D97706"
     db_hdrs = ["RECIPE NAME", "S.NO.", "CATEGORY", "INGREDIENT ITEM", "ITEM CODE",
-               "WEIGHT (KG)", "FALLBACK RATE", "KCAL / 100G", "YIELD (PCS)", "LOOKUP KEY"]
+               "WEIGHT (KG)", "FALLBACK RATE", "KCAL / 100G", "YIELD (PC / KG)", "LOOKUP KEY"]
     for ci, h in enumerate(db_hdrs, 1):
         c = ws_db.cell(1, ci, h)
         c.font = f_hdr
@@ -980,7 +1056,7 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
     # TAB 5: 5_Recipe_List_Lookup
     ws_lk = wb.create_sheet(title="5_Recipe_List_Lookup")
     ws_lk.sheet_properties.tabColor = "E11D48"
-    for ci, h in enumerate(["RECIPE NAME", "YIELD (PCS)"], 1):
+    for ci, h in enumerate(["RECIPE NAME", "YIELD", "UNIT"], 1):
         c = ws_lk.cell(1, ci, h)
         c.font = f_hdr
         c.fill = PatternFill("solid", fgColor="BE123C")
@@ -989,6 +1065,7 @@ def generate_super_colorful_excel(recipe_book, price_df, mrp_mult=4.0, oh_pct=0.
     for idx, r_name in enumerate(recipe_names, 2):
         ws_lk.cell(idx, 1, r_name).border = b_c
         ws_lk.cell(idx, 2, clean_book[r_name]["yield_pcs"]).border = b_c
+        ws_lk.cell(idx, 3, clean_book[r_name]["unit"].upper()).border = b_c
     ws_lk.column_dimensions["A"].width = 28
     ws_lk.column_dimensions["B"].width = 16
 
@@ -1035,7 +1112,19 @@ def on_rename(old_name, name_key):
 def on_yield(recipe_name, yield_key):
     entry = st.session_state.recipe_book.get(recipe_name)
     if entry is not None:
-        entry["yield_pcs"] = int(st.session_state.get(yield_key) or 1)
+        entry["yield_pcs"] = clean_yield(st.session_state.get(yield_key) or 1, entry.get("unit"))
+
+
+def on_unit(recipe_name, unit_key):
+    entry = st.session_state.recipe_book.get(recipe_name)
+    unit = clean_unit(st.session_state.get(unit_key))
+    if entry is None or unit == clean_unit(entry.get("unit")):
+        return
+    # Start a KG yield from the batch weight; the old price was per the old unit, so it is cleared
+    weight = float(usable_rows(entry["df"])["Quantity_KG"].sum())
+    entry.update(unit=unit, yield_pcs=clean_yield(weight if unit == "kg" else 100, unit), sell_price=None)
+    st.session_state.flash_msg = ("warning", f"'{recipe_name}' ab per {unit.upper()} hai. Yield "
+                                  f"{fmt_yield(entry['yield_pcs'], unit)} maana gaya hai, ise sahi kar lein.")
 
 
 def go_edit(recipe_name):
@@ -1055,7 +1144,7 @@ def on_duplicate(recipe_name):
     if src_e is None:
         return
     new_name = unique_name(f"{recipe_name} (COPY)")
-    st.session_state.recipe_book[new_name] = new_entry(src_e["df"], src_e["yield_pcs"], src_e.get("sell_price"))
+    st.session_state.recipe_book[new_name] = new_entry(src_e["df"], src_e["yield_pcs"], src_e.get("sell_price"), src_e.get("unit"))
     st.session_state.dd_recipe_selector = new_name
     st.session_state.flash_msg = ("success", f"📄 '{new_name}' ban gayi. Ab ise edit kar sakte hain.")
 
@@ -1077,7 +1166,8 @@ def on_new_recipe():
     if name in st.session_state.recipe_book:
         st.session_state.flash_msg = ("warning", f"'{name}' naam ki recipe pehle se hai.")
         return
-    st.session_state.recipe_book[name] = new_entry(pd.DataFrame([{}]), st.session_state.get("new_recipe_yield", 100))
+    st.session_state.recipe_book[name] = new_entry(pd.DataFrame([{}]), st.session_state.get("new_recipe_yield", 100),
+                                                   unit=st.session_state.get("new_recipe_unit"))
     st.session_state.dd_recipe_selector = name
     st.session_state.new_recipe_name = ""
     st.session_state.flash_msg = ("success", f"➕ '{name}' ban gayi. 'Recipe Edit' tab mein ingredients bharein.")
@@ -1164,7 +1254,8 @@ def costed_rows(entry):
 
 def recipe_summary(entry, mrp_mult, oh_pct):
     df = costed_rows(entry)
-    ypcs = max(int(entry.get("yield_pcs", 100) or 1), 1)
+    unit = clean_unit(entry.get("unit"))
+    ypcs = clean_yield(entry.get("yield_pcs", 100), unit)
     wt = float(df["Quantity_KG"].sum())
     rm = float(df["Total_Cost"].sum())
     cost_oh = rm * (1 + oh_pct / 100.0)
@@ -1181,7 +1272,7 @@ def recipe_summary(entry, mrp_mult, oh_pct):
     mrp_pc = cost_pc * mrp_mult
     sell = entry.get("sell_price") or mrp_pc
     return {
-        "yield": ypcs, "weight": wt, "rm_cost": rm, "cost_oh": cost_oh,
+        "yield": ypcs, "unit": unit, "u": "KG" if unit == "kg" else "Pc", "weight": wt, "rm_cost": rm, "cost_oh": cost_oh,
         "cost_pc": cost_pc, "mrp_pc": mrp_pc, "sell_pc": sell, "custom_price": bool(entry.get("sell_price")),
         "margin_pct": (sell - cost_pc) / sell * 100 if sell > 0 else 0.0,
         "kcal_100g": per100["kcal"], "per100": per100,
@@ -1196,10 +1287,10 @@ KPI_COLORS = ["#0284C7,#0369A1", "#059669,#047857", "#D97706,#B45309", "#E11D48,
 
 def render_kpis(s, mrp_mult, oh_pct):
     boxes = [
-        ("Batch Yield", f"{s['yield']:,} Pcs", "Finished Output"),
+        ("Batch Yield", fmt_yield(s["yield"], s["unit"]), "Finished Output"),
         ("Batch Weight", f"{s['weight']:,.3f} KG", f"{s['n_ing']} Ingredients"),
         ("Total Cost + OH", f"₹{s['cost_oh']:,.2f}", f"Incl. {oh_pct}% OH"),
-        ("Auto MRP / Pc", f"₹{s['mrp_pc']:,.2f}", f"Cost/Pc ₹{s['cost_pc']:,.2f} × {mrp_mult}"),
+        (f"Auto MRP / {s['u']}", f"₹{s['mrp_pc']:,.2f}", f"Cost/{s['u']} ₹{s['cost_pc']:,.2f} × {mrp_mult}"),
         ("Killori / 100g", f"{s['kcal_100g']:,.1f} kcal", "Nutrition Density"),
     ]
     for col, (lbl, num, tag), grad in zip(st.columns(5), boxes, KPI_COLORS):
@@ -1306,7 +1397,7 @@ with u2:
                                     accept_multiple_files=True, key="main_recipe_uploader")
     active_rec_files = main_rec_xls if main_rec_xls else sb_recipes
     if active_rec_files and st.button("⚡ Excel Recipes Load Karein", width="stretch"):
-        cnt, replaced, loaded_now = 0, 0, set()
+        cnt, replaced, loaded_now, no_yield = 0, 0, set(), []
         for rf in active_rec_files:
             try:
                 rf.seek(0)
@@ -1314,17 +1405,23 @@ with u2:
                 for s in xl.sheet_names:
                     if "price" in s.lower() or "rate" in s.lower():
                         continue
-                    for title_p, df_p, y_p in parse_recipe_excel(rf, s, st.session_state.price_lookup_dict):
+                    for title_p, df_p, y_p, unit_p in parse_recipe_excel(rf, s, st.session_state.price_lookup_dict):
                         if title_p in st.session_state.recipe_book and title_p not in loaded_now:
                             replaced += 1
-                        st.session_state.recipe_book[title_p] = new_entry(df_p, y_p)
+                        st.session_state.recipe_book[title_p] = new_entry(df_p, y_p, unit=unit_p)
                         loaded_now.add(title_p)
+                        if not y_p:
+                            no_yield.append(title_p)
                         cnt += 1
             except Exception as e_rx:
                 st.error(f"'{rf.name}' read nahi ho payi: {e_rx}")
         st.session_state.ed_ver += 1
         st.success(f"🎉 {len(loaded_now)} Recipe(s) Dropdown Mein Add Ho Gayi!"
                    + (f" ({replaced} purani recipes naye data se update hui.)" if replaced else ""))
+        if no_yield:
+            st.warning(f"⚠️ {len(no_yield)} recipe(s) mein yield nahi mila, isliye 100 pcs maana gaya. "
+                       "Sahi cost ke liye 'Recipe Edit' tab mein yield aur PC/KG bharein: "
+                       + ", ".join(no_yield[:15]) + (" …" if len(no_yield) > 15 else ""))
 
 with u3:
     st.markdown(
@@ -1412,9 +1509,9 @@ with tab_view:
     if view_choice == ALL_OPTION:
         summaries = {n: recipe_summary(book[n], mrp_mult_ui, oh_pct_ui) for n in recipe_options}
         port = pd.DataFrame([{
-            "Recipe": n, "Yield (Pcs)": s["yield"], "Ingredients": s["n_ing"],
-            "Batch Wt (KG)": s["weight"], "Cost + OH": s["cost_oh"], "Cost / Pc": s["cost_pc"],
-            "MRP / Pc": s["mrp_pc"], "Selling Price / Pc": s["sell_pc"], "Margin %": s["margin_pct"],
+            "Recipe": n, "Unit": s["u"].upper(), "Yield": s["yield"], "Ingredients": s["n_ing"],
+            "Batch Wt (KG)": s["weight"], "Cost + OH": s["cost_oh"], "Cost / Unit": s["cost_pc"],
+            "MRP / Unit": s["mrp_pc"], "Selling Price / Unit": s["sell_pc"], "Margin %": s["margin_pct"],
             "Kcal / 100g": s["kcal_100g"],
         } for n, s in summaries.items()])
 
@@ -1426,12 +1523,12 @@ with tab_view:
 
         f1, f2 = st.columns([0.6, 0.4])
         search = f1.text_input("🔍 Recipe dhundhein", key="view_search", placeholder="jaise: baklava")
-        sort_by = f2.selectbox("↕️ Sort karein", ["Naam (A-Z)", "Margin % (kam se zyada)", "Cost / Pc (zyada se kam)",
-                                                 "Selling Price / Pc (zyada se kam)"], key="view_sort")
+        sort_by = f2.selectbox("↕️ Sort karein", ["Naam (A-Z)", "Margin % (kam se zyada)", "Cost / Unit (zyada se kam)",
+                                                 "Selling Price / Unit (zyada se kam)"], key="view_sort")
         shown = port[port["Recipe"].str.contains(search.strip(), case=False, regex=False)] if search.strip() else port
         sort_map = {"Naam (A-Z)": ("Recipe", True), "Margin % (kam se zyada)": ("Margin %", True),
-                    "Cost / Pc (zyada se kam)": ("Cost / Pc", False),
-                    "Selling Price / Pc (zyada se kam)": ("Selling Price / Pc", False)}
+                    "Cost / Unit (zyada se kam)": ("Cost / Unit", False),
+                    "Selling Price / Unit (zyada se kam)": ("Selling Price / Unit", False)}
         s_col, s_asc = sort_map[sort_by]
         shown = shown.sort_values(s_col, ascending=s_asc)
 
@@ -1439,7 +1536,7 @@ with tab_view:
             shown, hide_index=True, width="stretch",
             column_config={
                 "Batch Wt (KG)": st.column_config.NumberColumn(format="%.3f"),
-                "Cost + OH": MONEY(), "Cost / Pc": MONEY(), "MRP / Pc": MONEY(), "Selling Price / Pc": MONEY(),
+                "Cost + OH": MONEY(), "Cost / Unit": MONEY(), "MRP / Unit": MONEY(), "Selling Price / Unit": MONEY(),
                 "Margin %": st.column_config.ProgressColumn("Margin %", format="%.1f%%", min_value=0, max_value=100),
                 "Kcal / 100g": st.column_config.NumberColumn(format="%.1f"),
             },
@@ -1449,19 +1546,19 @@ with tab_view:
             st.warning("📉 In recipes ka margin 50% se kam hai, price check karein: " + ", ".join(low))
 
         if len(shown) and HAS_PLOTLY:
-            fig_all = px.bar(shown, x="Recipe", y=["Cost / Pc", "Selling Price / Pc"], barmode="group",
-                             title="💰 Har Recipe: Cost / Pc vs Selling Price / Pc", height=380,
+            fig_all = px.bar(shown, x="Recipe", y=["Cost / Unit", "Selling Price / Unit"], barmode="group",
+                             title="💰 Har Recipe: Cost / Unit vs Selling Price / Unit", height=380,
                              color_discrete_sequence=["#D97706", "#059669"])
-            fig_all.update_layout(yaxis_title="₹ per piece", legend_title="")
+            fig_all.update_layout(yaxis_title="₹ per PC ya KG", legend_title="")
             st.plotly_chart(fig_all, width="stretch")
         elif len(shown):
-            st.bar_chart(shown.set_index("Recipe")[["Cost / Pc", "Selling Price / Pc"]])
+            st.bar_chart(shown.set_index("Recipe")[["Cost / Unit", "Selling Price / Unit"]])
 
         st.markdown("#### 📚 Har Recipe Ki Poori Detail")
         for n in shown["Recipe"]:
             s = summaries[n]
-            with st.expander(f"🍰 {n}  |  {s['yield']} pcs  |  Cost/Pc ₹{s['cost_pc']:,.2f}  |  "
-                             f"Price/Pc ₹{s['sell_pc']:,.2f}  |  Margin {s['margin_pct']:.0f}%"):
+            with st.expander(f"🍰 {n}  |  {fmt_yield(s['yield'], s['unit'])}  |  Cost/{s['u']} ₹{s['cost_pc']:,.2f}  |  "
+                             f"Price/{s['u']} ₹{s['sell_pc']:,.2f}  |  Margin {s['margin_pct']:.0f}%"):
                 df_n = costed_rows(book[n])
                 st.dataframe(df_n[["Category", "Ingredient", "Item_Code", "Quantity_KG", "Rate_Per_KG", "Total_Cost"]],
                              hide_index=True, width="stretch", column_config=ING_VIEW_CONFIG)
@@ -1504,7 +1601,7 @@ with tab_view:
         if not entry.get("sell_price") or sp_key not in st.session_state:
             st.session_state[sp_key] = round(float(entry.get("sell_price") or s["mrp_pc"]), 2)
         p1, p2, p3 = st.columns([0.35, 0.35, 0.3])
-        p1.number_input("Aapka Selling Price / Pc (₹)", min_value=0.0, step=1.0, key=sp_key,
+        p1.number_input(f"Aapka Selling Price / {s['u']} (₹)", min_value=0.0, step=1.0, key=sp_key,
                         on_change=on_sell_price, args=(view_choice, sp_key),
                         help="Badal kar Enter dabayein. Ye price save ho jayega aur Planner mein bhi use hoga.")
         target_fc = p2.slider("Target Food Cost %", 10, 60, 30, 1, key="target_fc",
@@ -1520,27 +1617,27 @@ with tab_view:
         food_cost = cost_pc / sp * 100 if sp > 0 else 0.0
         suggested = cost_pc / (target_fc / 100.0)
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Profit / Pc", f"₹{profit_pc:,.2f}")
+        m1.metric(f"Profit / {s['u']}", f"₹{profit_pc:,.2f}")
         m2.metric("Profit Margin", f"{(profit_pc / sp * 100 if sp > 0 else 0):.1f}%")
         m3.metric("Food Cost %", f"{food_cost:.1f}%", delta=f"{food_cost - target_fc:+.1f}% target se", delta_color="inverse")
         m4.metric(f"{target_fc}% food cost par price", f"₹{suggested:,.2f}")
         if sp <= 0:
             st.info("Selling price daalein.")
         elif profit_pc < 0:
-            st.error(f"🚨 Is price par har piece par ₹{-profit_pc:,.2f} ka nuksaan hai!")
+            st.error(f"🚨 Is price par har {s['u']} par ₹{-profit_pc:,.2f} ka nuksaan hai!")
         elif food_cost <= target_fc:
-            st.success(f"✅ Food cost target ({target_fc}%) ke andar hai. Batch ({s['yield']} pcs) par profit: ₹{profit_pc * s['yield']:,.2f}")
+            st.success(f"✅ Food cost target ({target_fc}%) ke andar hai. Batch ({fmt_yield(s['yield'], s['unit'])}) par profit: ₹{profit_pc * s['yield']:,.2f}")
         else:
             st.warning(f"⚠️ Food cost target se zyada hai. {target_fc}% ke liye price kam se kam ₹{suggested:,.2f} rakhein.")
 
         # ---- Nutrition panel ----
         st.markdown("#### 🥗 Nutrition (andaza)")
         n1, n2, n3, n4, n5 = st.columns(5)
-        n1.metric("Weight / Pc", f"{s['g_pc']:.1f} g")
-        n2.metric("Kcal / Pc", f"{s['per_pc']['kcal']:.0f}", f"{s['per100']['kcal']:.0f} / 100g", delta_color="off")
-        n3.metric("Protein / Pc", f"{s['per_pc']['protein']:.1f} g", f"{s['per100']['protein']:.1f} g / 100g", delta_color="off")
-        n4.metric("Fat / Pc", f"{s['per_pc']['fat']:.1f} g", f"{s['per100']['fat']:.1f} g / 100g", delta_color="off")
-        n5.metric("Carbs / Pc", f"{s['per_pc']['carbs']:.1f} g", f"{s['per100']['carbs']:.1f} g / 100g", delta_color="off")
+        n1.metric(f"Weight / {s['u']}", f"{s['g_pc']:.1f} g")
+        n2.metric(f"Kcal / {s['u']}", f"{s['per_pc']['kcal']:.0f}", f"{s['per100']['kcal']:.0f} / 100g", delta_color="off")
+        n3.metric(f"Protein / {s['u']}", f"{s['per_pc']['protein']:.1f} g", f"{s['per100']['protein']:.1f} g / 100g", delta_color="off")
+        n4.metric(f"Fat / {s['u']}", f"{s['per_pc']['fat']:.1f} g", f"{s['per100']['fat']:.1f} g / 100g", delta_color="off")
+        n5.metric(f"Carbs / {s['u']}", f"{s['per_pc']['carbs']:.1f} g", f"{s['per100']['carbs']:.1f} g / 100g", delta_color="off")
         note = "Ye values aam ingredient data se nikale gaye andaze hain, lab test nahi."
         if s["unknown_nutr"]:
             note += " In ingredients ka data nahi mila, isliye average maana gaya: " + ", ".join(s["unknown_nutr"])
@@ -1554,9 +1651,10 @@ with tab_edit:
 
     a1, a2, a3 = st.columns(3)
     with a1.popover("➕ Nayi recipe banayein", width="stretch"):
-        st.session_state.setdefault("new_recipe_yield", 100)
+        st.session_state.setdefault("new_recipe_yield", 100.0)
         st.text_input("Recipe ka naam", key="new_recipe_name", placeholder="jaise: KAJU KATLI")
-        st.number_input("Batch Yield (Pieces)", min_value=1, step=1, key="new_recipe_yield")
+        st.selectbox("Unit", ["pc", "kg"], format_func=str.upper, key="new_recipe_unit")
+        st.number_input("Batch Yield (PC ya KG)", min_value=0.01, step=1.0, key="new_recipe_yield")
         st.button("Banayein", type="primary", on_click=on_new_recipe, key="btn_new_recipe")
     a2.button("📄 Duplicate (copy) banayein", on_click=on_duplicate, args=(selected_recipe,),
               width="stretch", help="Variation banane ke liye, jaise kam sugar wala version")
@@ -1566,16 +1664,20 @@ with tab_edit:
 
     cur_entry = book[selected_recipe]
     uid = cur_entry.setdefault("uid", uuid.uuid4().hex[:8])
-    name_key, yield_key = f"name_{uid}", f"yield_{uid}"
+    unit = clean_unit(cur_entry.get("unit"))
+    name_key, unit_key, yield_key = f"name_{uid}", f"unit_{uid}", f"yield_{uid}_{unit}"
     if st.session_state.get(name_key) != selected_recipe:
         st.session_state[name_key] = selected_recipe
-    if yield_key not in st.session_state:
-        st.session_state[yield_key] = int(cur_entry.get("yield_pcs", 100) or 100)
+    st.session_state[unit_key] = unit
+    st.session_state[yield_key] = clean_yield(cur_entry.get("yield_pcs", 100), unit)
 
-    ed_col1, ed_col2 = st.columns([0.75, 0.25])
+    ed_col1, ed_col3, ed_col2 = st.columns([0.6, 0.15, 0.25])
     ed_col1.text_input("Recipe Name (badal kar Enter dabayein)", key=name_key,
                        on_change=on_rename, args=(selected_recipe, name_key))
-    ed_col2.number_input("Batch Yield (Pieces)", min_value=1, step=1, key=yield_key,
+    ed_col3.selectbox("Unit", ["pc", "kg"], format_func=str.upper, key=unit_key,
+                      on_change=on_unit, args=(selected_recipe, unit_key))
+    ed_col2.number_input("Batch Yield (KG)" if unit == "kg" else "Batch Yield (Pieces)",
+                         min_value=0.01 if unit == "kg" else 1, step=0.1 if unit == "kg" else 1, key=yield_key,
                          on_change=on_yield, args=(selected_recipe, yield_key))
 
     editor_key = f"editor_{uid}_{st.session_state.ed_ver}"
@@ -1597,8 +1699,8 @@ with tab_edit:
 
 # ----------------- TAB 3: PRODUCTION PLANNER -----------------
 with tab_plan:
-    st.markdown("#### 🏭 Production Planner — kitne pieces banane hain?")
-    st.caption("Recipes aur pieces chunein. App har recipe ki quantity scale karke poori raw material kharid list, "
+    st.markdown("#### 🏭 Production Planner — kitna maal banana hai?")
+    st.caption("Recipes aur quantity (PC ya KG) chunein. App har recipe ki quantity scale karke poori raw material kharid list, "
                "cost aur expected profit bata dega.")
     st.session_state.plan_recipes = [r for r in st.session_state.get("plan_recipes", []) if r in recipe_options]
     plan_sel = st.multiselect("Aaj kaun si recipes banani hain?", recipe_options, key="plan_recipes",
@@ -1611,9 +1713,11 @@ with tab_plan:
         q_cols = st.columns(min(len(plan_sel), 4))
         for i, n in enumerate(plan_sel):
             e = book[n]
-            k = f"plan_qty_{e['uid']}"
-            st.session_state.setdefault(k, int(e["yield_pcs"]))
-            qty[n] = q_cols[i % len(q_cols)].number_input(f"{n} (pcs)", min_value=0, step=10, key=k)
+            kg = clean_unit(e.get("unit")) == "kg"
+            k = f"plan_qty_{e['uid']}_{'kg' if kg else 'pc'}"
+            st.session_state.setdefault(k, clean_yield(e["yield_pcs"], e.get("unit")))
+            qty[n] = q_cols[i % len(q_cols)].number_input(
+                f"{n} ({'KG' if kg else 'pcs'})", min_value=0.0 if kg else 0, step=0.5 if kg else 10, key=k)
 
         summary_rows, detail_parts = [], []
         for n in plan_sel:
@@ -1628,9 +1732,9 @@ with tab_plan:
             cost_total = s["cost_oh"] * factor
             sales = s["sell_pc"] * qty[n]
             summary_rows.append({
-                "Recipe": n, "Pieces": qty[n], "Batches": round(factor, 2),
+                "Recipe": n, "Unit": s["u"].upper(), "Qty": qty[n], "Batches": round(factor, 2),
                 "Total Wt (KG)": s["weight"] * factor, "Cost + OH (₹)": cost_total,
-                "Cost / Pc (₹)": s["cost_pc"], "Price / Pc (₹)": s["sell_pc"],
+                "Cost / Unit (₹)": s["cost_pc"], "Price / Unit (₹)": s["sell_pc"],
                 "Sales Value (₹)": sales, "Profit (₹)": sales - cost_total,
             })
         plan_df = pd.DataFrame(summary_rows)
@@ -1651,7 +1755,8 @@ with tab_plan:
             detail = detail.drop(columns="_key")
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Kul Pieces", f"{int(plan_df['Pieces'].sum()):,}")
+        by_unit = plan_df.groupby("Unit")["Qty"].sum()
+        k1.metric("Kul Maal", " + ".join(fmt_yield(v, u) for u, v in by_unit.items()))
         k2.metric("Raw Material Kharid", f"₹{rm_df['Total_Cost'].sum():,.2f}")
         k3.metric("Expected Sales", f"₹{plan_df['Sales Value (₹)'].sum():,.2f}")
         k4.metric("Expected Profit", f"₹{plan_df['Profit (₹)'].sum():,.2f}")
@@ -1659,7 +1764,7 @@ with tab_plan:
         st.markdown("**📋 Production Summary**")
         st.dataframe(plan_df, hide_index=True, width="stretch", column_config={
             "Total Wt (KG)": st.column_config.NumberColumn(format="%.3f"),
-            **{c: MONEY() for c in ["Cost + OH (₹)", "Cost / Pc (₹)", "Price / Pc (₹)", "Sales Value (₹)", "Profit (₹)"]},
+            **{c: MONEY() for c in ["Cost + OH (₹)", "Cost / Unit (₹)", "Price / Unit (₹)", "Sales Value (₹)", "Profit (₹)"]},
         })
 
         st.markdown("**🛒 Raw Material Kharid List (saari recipes mila kar)**")
@@ -1675,7 +1780,7 @@ with tab_plan:
         with st.expander("👩‍🍳 Kitchen Sheet — har recipe ki scaled quantity"):
             for n in plan_sel:
                 part = detail[detail["Recipe"] == n] if not detail.empty else detail
-                st.markdown(f"**{n}** — {qty[n]} pcs")
+                st.markdown(f"**{n}** — {fmt_yield(qty[n], book[n].get('unit'))}")
                 if part.empty:
                     st.caption("Koi ingredient nahi.")
                 else:
