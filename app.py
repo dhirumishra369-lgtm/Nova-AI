@@ -211,6 +211,7 @@ def state_to_json(book, price_df):
         "price_list": {"columns": [str(c) for c in price_df.columns],
                        "data": [[None if pd.isna(v) else (v if isinstance(v, (int, float, str, bool)) else str(v))
                                  for v in row] for row in price_df.itertuples(index=False)]},
+        "rm_json": rm_json(),
     }, ensure_ascii=False, indent=1)
 
 
@@ -225,6 +226,14 @@ def json_to_state(text):
     price_df = pd.DataFrame(pl.get("data", []), columns=pl.get("columns") or EMPTY_PRICE_DF.columns)
     alias = {str(k).lower(): str(v).lower() for k, v in (data.get("custom_alias") or {}).items()}
     return book, price_df, alias
+
+
+def load_store_rm():
+    try:
+        with open(STORE_FILE, "r", encoding="utf-8") as f:
+            return rm_from_text(f.read())
+    except OSError:
+        return None
 
 
 def load_store_file():
@@ -1199,6 +1208,10 @@ def on_restore():
     if not book:
         st.session_state.flash_msg = ("warning", "Backup file mein koi recipe nahi mili.")
         return
+    rm_new = rm_from_text(up.getvalue().decode("utf-8"))
+    if rm_new:
+        st.session_state.rm = rm_new
+        rm_changed()
     st.session_state.recipe_book = book
     st.session_state.custom_alias = alias
     st.session_state.price_list_df = price_df
@@ -1339,6 +1352,770 @@ def plan_to_excel(summary_df, rm_df, detail_df):
     return out.getvalue()
 
 
+# ================= RM CONTROL: opening, received, issue, recipe need, closing, damage, trial =================
+RM_TYPES = ["Production", "Issue", "Received", "Damage", "Trial", "Wastage Store", "Wastage Floor"]
+RM_ITEM_TYPES = ("Production", "Damage", "Trial")  # entered per finished item; the rest are per raw material
+RM_LED = ["date", "type", "name", "qty", "section"]
+
+
+def _rm_text(v):
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return str(v).strip()
+
+
+def _rm_day(v):
+    if isinstance(v, datetime.datetime):
+        return v.date().isoformat()
+    if isinstance(v, datetime.date):
+        return v.isoformat()
+    return ""
+
+
+def import_rm_system(data):
+    """Read the THF RM System workbook: materials, exploded recipes and every dated entry."""
+    from python_calamine import CalamineWorkbook
+    wb = CalamineWorkbook.from_filelike(io.BytesIO(data))
+    need_sheets = ("RM_MASTER", "RECIPE_CATALOG", "RECIPE_BOM", "SEMI_MASTER", "SEMI_BOM", "PRODUCTION")
+    lost = [s for s in need_sheets if s not in wb.sheet_names]
+    if lost:
+        raise ValueError("Ye THF RM System file nahi lagti. Ye sheets nahi mili: " + ", ".join(lost))
+
+    def rows(sheet, start=5):
+        if sheet not in wb.sheet_names:
+            return []
+        out = wb.get_sheet_by_name(sheet).to_python(skip_empty_area=False)
+        return [r + [""] * (40 - len(r)) for r in out[start - 1:]]
+
+    conv = {}
+    for r in rows("SETTINGS"):
+        if _rm_text(r[2]) and _rm_text(r[3]):
+            conv[(_rm_text(r[2]).upper(), _rm_text(r[3]).upper())] = to_float(r[4], 1.0)
+
+    def factor(unit, base):
+        u, b = _rm_text(unit).upper(), _rm_text(base).upper()
+        return 1.0 if not u or u == b else conv.get((u, b), 0.0)
+
+    counted = {_rm_text(r[1]): to_float(r[9], None) for r in rows("RM_FLOW") if _rm_text(r[1])}
+    mat = [[_rm_text(r[0]), _rm_text(r[1]), _rm_text(r[2]), to_float(r[3]), to_float(r[5]), counted.get(_rm_text(r[1]))]
+           for r in rows("RM_MASTER") if _rm_text(r[1])]
+    pos = {m[1]: i for i, m in enumerate(mat)}
+    by_code = {m[0]: m[1] for m in mat if m[0]}
+
+    semi = {_rm_text(r[1]): (_rm_text(r[2]), to_float(r[3]) or 1.0) for r in rows("SEMI_MASTER") if _rm_text(r[1])}
+    semi_rm = {}
+    for r in rows("SEMI_BOM"):
+        s, m = _rm_text(r[0]), _rm_text(r[3])
+        if s in semi and m in pos:
+            q = to_float(r[4]) * factor(r[5], mat[pos[m]][2]) * (1 + to_float(r[6])) / semi[s][1]
+            semi_rm.setdefault(s, []).append((m, q))
+
+    items, recipe_yield = [], {}
+    for r in rows("RECIPE_CATALOG"):
+        if _rm_text(r[1]):
+            items.append([_rm_text(r[1]), _rm_text(r[0]), _rm_text(r[2]), _rm_text(r[3]), to_float(r[6])])
+            recipe_yield[_rm_text(r[1])] = to_float(r[7]) or 1.0
+    need = {}
+    for r in rows("RECIPE_BOM"):
+        it, m = _rm_text(r[0]), _rm_text(r[2])
+        if it not in recipe_yield or not m:
+            continue
+        base = mat[pos[m]][2] if m in pos else semi.get(m, ("", 1))[0]
+        q = to_float(r[3]) * factor(r[4], base) * (1 + to_float(r[5])) / recipe_yield[it]
+        d = need.setdefault(it, {})
+        for name, part in ([(m, 1.0)] if m in pos else semi_rm.get(m, [])):
+            d[pos[name]] = d.get(pos[name], 0.0) + q * part
+
+    sec, code_item = {i[0]: i[2] for i in items}, {i[1]: i[0] for i in items}
+    led = []
+    grid = wb.get_sheet_by_name("PRODUCTION").to_python(skip_empty_area=False)
+    days = [_rm_day(v) for v in grid[3][3:34]]
+    for r in grid[4:]:
+        nm = _rm_text(r[1])
+        nm = nm if nm in sec else code_item.get(nm, "")
+        if nm:
+            led += [[d, "Production", nm, to_float(q), sec[nm]] for d, q in zip(days, r[3:34])
+                    if d > "2000" and isinstance(q, (int, float))]
+    for r in rows("REJECTED"):
+        nm = _rm_text(r[1])
+        nm = nm if nm in sec else code_item.get(nm, "")
+        if nm and to_float(r[2]) > 0:
+            led.append([_rm_day(r[0]), "Trial" if "trial" in _rm_text(r[3]).lower() else "Damage", nm, to_float(r[2]), sec[nm]])
+
+    def rm_name(v):
+        t = _rm_text(v)
+        return t if t in pos else by_code.get(t, "")
+
+    for r in rows("STORE_ISSUE"):
+        nm = rm_name(r[3])
+        if nm:
+            led.append([_rm_day(r[0]), "Issue", nm, (to_float(r[5]) - to_float(r[7])) * factor(r[6], mat[pos[nm]][2]), _rm_text(r[2])])
+    for r in rows("STORE_RECEIPT"):
+        nm = rm_name(r[3])
+        if nm:
+            led.append([_rm_day(r[0]), "Received", nm, to_float(r[5]) * factor(r[6], mat[pos[nm]][2]), ""])
+    for r in rows("WASTAGE"):
+        nm = rm_name(r[3])
+        if nm:
+            kind = "Wastage Store" if _rm_text(r[2]).lower() == "store" else "Wastage Floor"
+            led.append([_rm_day(r[0]), kind, nm, to_float(r[5]) * factor(r[6], mat[pos[nm]][2]), ""])
+    month = max((d for d in days if d > "2000"), default=datetime.date.today().isoformat())[:7]
+    return {"month": month, "mat": mat, "items": items, "led": led,
+            "need": {k: [[i, round(q, 8)] for i, q in d.items()] for k, d in need.items()}}
+
+
+def rm_changed():
+    st.session_state.rm_ver = st.session_state.get("rm_ver", 0) + 1
+
+
+def rm_json():
+    if not st.session_state.get("rm"):
+        return ""
+    key = st.session_state.get("rm_ver", 0)
+    if st.session_state.get("_rm_json", (None,))[0] != key:
+        st.session_state._rm_json = (key, json.dumps(st.session_state.rm, ensure_ascii=False, separators=(",", ":")))
+    return st.session_state._rm_json[1]
+
+
+def rm_from_text(text):
+    """RM data from a store/backup file; None when the file is older and has none."""
+    try:
+        raw = json.loads(text).get("rm_json")
+        rm = json.loads(raw) if raw else None
+        return rm if rm and all(k in rm for k in ("month", "mat", "items", "need", "led")) else None
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def rm_compute(rm, d1, d2):
+    """Stock flow and recipe-vs-actual for the period d1..d2 (ISO dates)."""
+    mat = pd.DataFrame(rm["mat"], columns=["Code", "Material", "Unit", "Rate", "Opening", "Counted"])
+    mat["Counted"] = pd.to_numeric(mat["Counted"], errors="coerce")
+    led = pd.DataFrame(rm["led"], columns=RM_LED)
+    led["qty"] = pd.to_numeric(led["qty"], errors="coerce").fillna(0.0)
+    before = led[(led["date"] < d1) & (led["date"] >= rm["month"])]
+    led_in = led[(led["date"] >= d1) & (led["date"] <= d2)]
+    rate = mat["Rate"].to_numpy()
+    unit_cost = {k: sum(q * rate[i] for i, q in v) for k, v in rm["need"].items()}
+
+    def by_mat(frame, kind):
+        return mat["Material"].map(frame[frame["type"] == kind].groupby("name")["qty"].sum()).fillna(0.0)
+
+    # stock at the start of the period = month opening + earlier moves of the same month
+    mat["Opening"] = mat["Opening"] + by_mat(before, "Received") - by_mat(before, "Issue") - by_mat(before, "Wastage Store")
+    for col, kind in (("Received", "Received"), ("Issue", "Issue"), ("Store Wastage", "Wastage Store"), ("Floor Wastage", "Wastage Floor")):
+        mat[col] = by_mat(led_in, kind)
+    mat["Closing"] = mat["Opening"] + mat["Received"] - mat["Issue"] - mat["Store Wastage"]
+    mat["Closing Farak"] = mat["Counted"] - mat["Closing"]
+    made = led_in[led_in["type"].isin(RM_ITEM_TYPES)].copy()
+    made["value"] = made["qty"] * made["name"].map(unit_cost).fillna(0.0)
+    tot = [0.0] * len(mat)
+    for name, q in made.groupby("name")["qty"].sum().items():
+        for i, per in rm["need"].get(name, []):
+            tot[i] += q * per
+    mat["Recipe Need"] = tot
+    mat["Farak"] = mat["Issue"] - mat["Recipe Need"]
+    for col in ("Opening", "Received", "Issue", "Closing", "Recipe Need", "Farak"):
+        mat[col + " ₹"] = mat[col] * mat["Rate"]
+    mat["Status"] = [
+        "" if n <= 0 and i <= 0 else "Issue entry baaki" if i <= 0 else "Recipe mein nahi" if n <= 0
+        else "🔴 Zyada laga" if i > n * 1.02 else "🟠 Kam laga" if i < n * 0.98 else "🟢 Sahi"
+        for n, i in zip(mat["Recipe Need"], mat["Issue"])]
+    issue = led_in[led_in["type"] == "Issue"].copy()
+    issue["value"] = issue["qty"] * issue["name"].map(dict(zip(mat["Material"], mat["Rate"]))).fillna(0.0)
+    wmap = dict(zip(mat["Material"], mat["Rate"]))
+    waste = led_in[led_in["type"].str.startswith("Wastage")]
+    order = list(dict.fromkeys(i[2] for i in rm["items"] if i[2]))
+    dept = pd.DataFrame({"Department": order})
+    dept["Production Qty"] = dept["Department"].map(made[made["type"] == "Production"].groupby("section")["qty"].sum()).fillna(0.0)
+    dept["Recipe Need ₹"] = dept["Department"].map(made.groupby("section")["value"].sum()).fillna(0.0)
+    dept["Issue ₹"] = dept["Department"].map(issue.groupby("section")["value"].sum()).fillna(0.0)
+    dept["Farak ₹"] = dept["Issue ₹"] - dept["Recipe Need ₹"]
+    for kind in ("Damage", "Trial"):
+        dept[kind + " ₹"] = dept["Department"].map(made[made["type"] == kind].groupby("section")["value"].sum()).fillna(0.0)
+    day = pd.DataFrame({"Recipe Need ₹": made.groupby("date")["value"].sum(), "Issue ₹": issue.groupby("date")["value"].sum()}).fillna(0.0)
+    return {"mat": mat, "dept": dept, "day": day.rename_axis("Tareekh").reset_index(), "made": made, "cost": unit_cost,
+            "damage": float(made[made["type"] == "Damage"]["value"].sum()), "trial": float(made[made["type"] == "Trial"]["value"].sum()),
+            "waste": float(sum(q * wmap.get(n, 0.0) for n, q in zip(waste["name"], waste["qty"]))),
+            "outside": int((~led["date"].str.startswith(rm["month"])).sum()), "n_issue": int((led_in["type"] == "Issue").sum())}
+
+
+def rm_inr(v):
+    sign, a = ("-" if v < 0 else ""), abs(float(v))
+    return sign + (f"₹{a / 1e7:.2f} Cr" if a >= 1e7 else f"₹{a / 1e5:.2f} L" if a >= 1e5 else f"₹{a:,.0f}")
+
+
+def rm_cards(cards):
+    for col, (lbl, num, tag, grad) in zip(st.columns(len(cards)), cards):
+        col.markdown(
+            f'<div class="kpi-box" style="background:linear-gradient(135deg,{grad});margin-bottom:10px;">'
+            f'<div class="kpi-lbl">{lbl}</div><div class="kpi-num">{num}</div><div class="kpi-tag">{tag}</div></div>',
+            unsafe_allow_html=True)
+
+
+def rm_report_excel(res, item_rows):
+    out = io.BytesIO()
+    cols = ["Code", "Material", "Unit", "Rate", "Opening", "Received", "Issue", "Store Wastage", "Closing", "Counted", "Closing Farak",
+            "Recipe Need", "Farak", "Recipe Need ₹", "Issue ₹", "Farak ₹", "Status"]
+    with pd.ExcelWriter(out, engine="openpyxl") as xw:
+        for sheet, df, color in (("1_Department", res["dept"], "4338CA"), ("2_RM_Hisaab", res["mat"][cols], "0F766E"),
+                                 ("3_Roz_Ka_RM", res["day"], "0369A1"), ("4_Item_Production", item_rows, "D97706")):
+            df.to_excel(xw, sheet_name=sheet, index=False)
+            ws = xw.sheets[sheet]
+            for ci, col in enumerate(df.columns, 1):
+                h = ws.cell(1, ci)
+                h.font = Font(name="Calibri", bold=True, color="FFFFFF")
+                h.fill = PatternFill("solid", fgColor=color)
+                h.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                ws.column_dimensions[get_column_letter(ci)].width = 34 if col in ("Material", "Item") else 15
+                if pd.api.types.is_numeric_dtype(df[col]):
+                    for r in range(2, len(df) + 2):
+                        ws.cell(r, ci).number_format = '"₹"#,##0' if "₹" in col else "#,##0.00"
+            ws.row_dimensions[1].height = 30
+            ws.freeze_panes = "C2"
+            ws.auto_filter.ref = ws.dimensions
+    return out.getvalue()
+
+
+def on_rm_stock_edit(key):
+    rm = st.session_state.rm
+    for pos_, cols in (st.session_state.get(key) or {}).get("edited_rows", {}).items():
+        row = rm["mat"][int(pos_)]
+        for col, i in (("Rate", 3), ("Opening", 4), ("Gini Hui Closing", 5)):
+            if col in cols:
+                row[i] = to_float(cols[col], None if i == 5 else 0.0)
+    rm_changed()
+
+
+def on_rm_grid_save(key, base_names, day_iso, kind, section):
+    """Save the grid: the shown day/type/department is replaced, so saving twice never doubles it."""
+    rm = st.session_state.rm
+    edits = (st.session_state.get(key) or {}).get("edited_rows", {})
+    old = {}
+    keep = []
+    for r in rm["led"]:
+        if r[0] == day_iso and r[1] == kind and (r[4] == section or kind in ("Received", "Wastage Store", "Wastage Floor")):
+            old[r[2]] = old.get(r[2], 0.0) + r[3]
+        else:
+            keep.append(r)
+    for i, cols in edits.items():
+        if "Quantity" in cols:
+            old[base_names[int(i)]] = to_float(cols["Quantity"], None)
+    rows = [[day_iso, kind, n, q, section] for n, q in old.items() if q is not None and (q > 0 or kind == "Production")]
+    rm["led"] = keep + rows
+    rm_changed()
+    st.session_state.flash_msg = ("success", f"✅ {kind} {day_iso[8:]}-{day_iso[5:7]}: {sum(1 for r in rows if r[3])} entry save ho gayi.")
+
+
+def render_rm_tab():
+    rm = st.session_state.get("rm")
+    with st.expander("📥 THF RM System Excel upload karein", expanded=not rm):
+        st.caption("Isme recipe, RM rate, production, issue, received aur damage sab hota hai. Nayi file purane RM data ki jagah le legi.")
+        up = st.file_uploader("THF_RM_System file (.xlsx)", type=["xlsx"], key="rm_uploader")
+        if up is not None and st.button("⚡ RM File Load Karein", type="primary", key="btn_rm_load"):
+            try:
+                with st.spinner("File padhi ja rahi hai..."):
+                    st.session_state.rm = import_rm_system(up.getvalue())
+                rm_changed()
+                n = st.session_state.rm
+                st.session_state.flash_msg = ("success", f"✅ RM file load ho gayi: {len(n['mat'])} material, {len(n['need'])} recipe, {len(n['led']):,} entry.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"RM file load nahi hui: {e}")
+    if not rm:
+        st.info("RM dashboard dekhne ke liye upar RM System ki Excel file upload karein.")
+        return
+
+    y, m = int(rm["month"][:4]), int(rm["month"][5:7])
+    first = datetime.date(y, m, 1)
+    last = (first + datetime.timedelta(days=32)).replace(day=1) - datetime.timedelta(days=1)
+    span = st.slider("📅 Kaunsi tareekh ka hisaab?", min_value=first, max_value=last, value=(first, last), format="DD MMM", key=f"rm_span_{rm['month']}")
+    d1, d2 = span[0].isoformat(), span[1].isoformat()
+    memo = (st.session_state.get("rm_ver", 0), d1, d2)
+    if st.session_state.get("_rm_res", (None,))[0] != memo:
+        st.session_state._rm_res = (memo, rm_compute(rm, d1, d2))
+    res = st.session_state._rm_res[1]
+    mat, dept = res["mat"], res["dept"]
+    need, used = float(mat["Recipe Need ₹"].sum()), float(mat["Issue ₹"].sum())
+
+    st.markdown("##### 🏬 Store stock")
+    rm_cards([
+        ("Opening (kitna tha)", rm_inr(mat["Opening ₹"].sum()), "Khali hai: Stock tab mein bharein" if not mat["Opening"].any() else f"{int((mat['Opening'] > 0).sum())} material", "#2563EB,#1E40AF"),
+        ("Received (kitna aaya)", rm_inr(mat["Received ₹"].sum()), f"{int((mat['Received'] > 0).sum())} material", "#059669,#065F46"),
+        ("Issue (kitna diya)", rm_inr(used), f"{res['n_issue']} entry", "#D97706,#92400E"),
+        ("Closing (kitna bacha)", rm_inr(mat["Closing ₹"].sum()), "Opening + aaya − issue − wastage", "#0F766E,#134E4A"),
+    ])
+    st.markdown("##### ⚖️ Recipe vs asli")
+    rm_cards([
+        ("Recipe se lagna chahiye", rm_inr(need), "Production + damage + trial × recipe", "#7C3AED,#4C1D95"),
+        ("Asli mein laga (issue)", rm_inr(used), f"Zaroorat ka {used / need * 100:.1f}%" if need else "-", "#DB2777,#831843"),
+        ("Farak (laga − chahiye)", rm_inr(used - need), "Issue poora bharne ke baad hi sahi" if used < need * 0.5 else "Issue ke hisaab se", "#DC2626,#7F1D1D"),
+    ])
+    st.markdown("##### 💔 Nuksaan")
+    rm_cards([
+        ("Damage", rm_inr(res["damage"]), "Bana hua maal", "#EA580C,#9A3412"),
+        ("Trial", rm_inr(res["trial"]), "Trial mein laga RM", "#0891B2,#155E75"),
+        ("RM Wastage", rm_inr(res["waste"]), "Store + floor", "#BE123C,#881337"),
+        ("Total nuksaan", rm_inr(res["damage"] + res["trial"] + res["waste"]), f"Need ka {(res['damage'] + res['trial'] + res['waste']) / need * 100:.2f}%" if need else "-", "#475569,#1E293B"),
+    ])
+    note = st.container()
+    if res["outside"]:
+        note.warning(f"⚠️ {res['outside']} entry ki tareekh {first.strftime('%b %Y')} ki nahi hai, isliye wo yahan nahi gini. Excel mein tareekh sahi karke file dobara upload karein.")
+
+    t1, t2, t3, t6, t4, t5 = st.tabs(["📊 Dashboard", "📦 Material Hisaab", "🔍 Item Ka RM", "🎤 Bol Kar Entry", "✍️ Roz Ki Entry", "🏬 Opening / Closing"])
+    rs = lambda: st.column_config.NumberColumn(format="₹%.0f")  # noqa: E731
+    with t1:
+        a, b = st.columns(2)
+        top = mat.nlargest(12, "Recipe Need ₹")
+        if HAS_PLOTLY:
+            f1 = px.bar(dept, y="Department", x=["Recipe Need ₹", "Issue ₹"], barmode="group", orientation="h", height=430,
+                        title="Department: chahiye vs issue", color_discrete_sequence=["#7C3AED", "#F59E0B"])
+            f1.update_layout(yaxis_autorange="reversed", yaxis_title="", xaxis_title="", legend_title="", legend_orientation="h")
+            a.plotly_chart(f1, width="stretch")
+            f2 = px.bar(top, y="Material", x="Recipe Need ₹", orientation="h", height=430, title="Sabse zyada lagne wale 12 material",
+                        color_discrete_sequence=["#0D9488"])
+            f2.update_layout(yaxis_autorange="reversed", yaxis_title="", xaxis_title="")
+            b.plotly_chart(f2, width="stretch")
+            if len(res["day"]):
+                f3 = px.bar(res["day"], x="Tareekh", y=["Recipe Need ₹", "Issue ₹"], barmode="group", height=340,
+                            title="Roz kitna RM chahiye tha vs kitna issue hua", color_discrete_sequence=["#6366F1", "#F59E0B"])
+                f3.update_layout(yaxis_title="", xaxis_title="", legend_title="", legend_orientation="h")
+                st.plotly_chart(f3, width="stretch")
+        else:
+            a.bar_chart(dept.set_index("Department")[["Recipe Need ₹", "Issue ₹"]])
+            b.bar_chart(top.set_index("Material")["Recipe Need ₹"])
+            if len(res["day"]):
+                st.bar_chart(res["day"].set_index("Tareekh"))
+        st.dataframe(dept, hide_index=True, width="stretch", column_config={
+            "Production Qty": st.column_config.NumberColumn(format="%.0f"), **{c: rs() for c in dept.columns if "₹" in c}})
+    with t2:
+        c1, c2 = st.columns([0.6, 0.4])
+        q = c1.text_input("🔍 Material ya code", key="rm_find", placeholder="jaise: maida, RM0279")
+        only = c2.selectbox("Kya dikhayein?", ["Jo use hua ya stock mein hai", "Sab material", "🔴 Zyada laga", "🟠 Kam laga", "Issue entry baaki"], key="rm_only")
+        show = mat[(mat[["Opening", "Received", "Issue", "Recipe Need"]] != 0).any(axis=1)] if only.startswith("Jo") else \
+            mat if only == "Sab material" else mat[mat["Status"] == only]
+        if q.strip():
+            show = show[(show["Material"] + " " + show["Code"]).str.contains(q.strip(), case=False, regex=False)]
+        st.dataframe(
+            show.sort_values("Recipe Need ₹", ascending=False)[["Material", "Code", "Unit", "Opening", "Received", "Issue", "Store Wastage", "Closing",
+                                                               "Counted", "Closing Farak", "Recipe Need", "Farak", "Farak ₹", "Status"]],
+            hide_index=True, width="stretch", height=460,
+            column_config={**{c: st.column_config.NumberColumn(format="%.2f") for c in
+                              ("Opening", "Received", "Issue", "Store Wastage", "Closing", "Closing Farak", "Recipe Need", "Farak")},
+                           "Counted": st.column_config.NumberColumn("Gini Hui Closing", format="%.2f"), "Farak ₹": rs()})
+    with t3:
+        names = [i[0] for i in rm["items"]]
+        info = {i[0]: i for i in rm["items"]}
+        made_q = res["made"][res["made"]["type"] == "Production"].groupby("name")["qty"].sum()
+        it = st.selectbox("Item chunein", names, index=names.index("MILK BREAD") if "MILK BREAD" in names else 0, key="rm_item")
+        default = float(made_q.get(it, 0.0)) or 1.0
+        qty = st.number_input(f"Kitna banana hai ({info[it][3] or 'unit'})", min_value=0.0, value=default, step=1.0, key=f"rm_q_{it}_{d1}_{d2}",
+                              help="Shuru mein is period ka asli production dikhta hai. Badal bhi sakte hain.")
+        lines = pd.DataFrame([{"Material": rm["mat"][i][1], "Code": rm["mat"][i][0], "Unit": rm["mat"][i][2], "RM Chahiye": per * qty,
+                               "Rate": rm["mat"][i][3], "Cost ₹": per * qty * rm["mat"][i][3]} for i, per in rm["need"].get(it, [])],
+                             columns=["Material", "Code", "Unit", "RM Chahiye", "Rate", "Cost ₹"]).sort_values("Cost ₹", ascending=False)
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Is period mein bana", f"{made_q.get(it, 0.0):,.0f}")
+        k2.metric("RM cost / unit", f"₹{res['cost'].get(it, 0.0):,.2f}")
+        k3.metric("Total RM cost", rm_inr(lines["Cost ₹"].sum()))
+        if lines.empty:
+            st.warning("Is item ki recipe file mein nahi hai.")
+        st.dataframe(lines, hide_index=True, width="stretch", column_config={
+            "RM Chahiye": st.column_config.NumberColumn(format="%.3f"), "Rate": st.column_config.NumberColumn(format="₹%.2f"),
+            "Cost ₹": st.column_config.NumberColumn(format="₹%.2f")})
+    with t6:
+        render_spoken_entry(rm, first, last)
+    with t4:
+        g1, g2, g3 = st.columns(3)
+        kind = g1.selectbox("Kya bharna hai?", RM_TYPES, key="rm_kind")
+        day = g2.date_input("Tareekh", value=min(max(datetime.date.today(), first), last), min_value=first, max_value=last, key=f"rm_day_{rm['month']}", format="DD/MM/YYYY")
+        has_sec = kind in RM_ITEM_TYPES or kind == "Issue"
+        section = g3.selectbox("Department", dept["Department"].tolist(), key="rm_sec", disabled=not has_sec)
+        section = section if has_sec else ""
+        if kind in RM_ITEM_TYPES:
+            base = [(i[0], i[1], i[3]) for i in rm["items"] if i[2] == section]
+        else:
+            used_idx = {i for n in rm["items"] if n[2] == section for i, _ in rm["need"].get(n[0], [])} if kind == "Issue" else set()
+            order = sorted(range(len(rm["mat"])), key=lambda i: (i not in used_idx, i))
+            base = [(rm["mat"][i][1], rm["mat"][i][0], rm["mat"][i][2]) for i in order]
+        d_iso, have = day.isoformat(), {}
+        for r in rm["led"]:
+            if r[0] == d_iso and r[1] == kind and (r[4] == section or not has_sec):
+                have[r[2]] = have.get(r[2], 0.0) + r[3]
+        grid_df = pd.DataFrame({"Naam": [b_[0] for b_ in base], "Code": [b_[1] for b_ in base], "Unit": [b_[2] for b_ in base],
+                                "Quantity": pd.Series([have.get(b_[0]) for b_ in base], dtype=float)})
+        gkey = f"rm_grid_{kind}_{d_iso}_{section}_{st.session_state.get('rm_ver', 0)}"
+        st.data_editor(grid_df, hide_index=True, width="stretch", height=430, key=gkey, disabled=["Naam", "Code", "Unit"],
+                       column_config={"Quantity": st.column_config.NumberColumn(min_value=0.0, format="%.3f")})
+        st.button("💾 Entry Save Karein", type="primary", key="btn_rm_grid", on_click=on_rm_grid_save,
+                  args=(gkey, [b_[0] for b_ in base], d_iso, kind, section))
+        st.caption("Quantity bhar kar Save dabayein. Usi din ki entry dobara kholne par purana number dikhega, wahin sudhar sakte hain.")
+    with t5:
+        st.caption("Opening = mahine ki 1 tareekh ka stock. Gini Hui Closing = mahine ke end mein gin kar. Dono turant save hote hain.")
+        skey = f"rm_stock_{st.session_state.get('rm_ver', 0)}"
+        stock = pd.DataFrame(rm["mat"], columns=["Code", "Material", "Unit", "Rate", "Opening", "Gini Hui Closing"])
+        stock["Gini Hui Closing"] = pd.to_numeric(stock["Gini Hui Closing"], errors="coerce")
+        st.data_editor(stock, hide_index=True, width="stretch", height=480, key=skey, on_change=on_rm_stock_edit, args=(skey,),
+                       disabled=["Code", "Material", "Unit"],
+                       column_config={"Rate": st.column_config.NumberColumn(min_value=0.0, format="₹%.2f"),
+                                      "Opening": st.column_config.NumberColumn(min_value=0.0, format="%.3f"),
+                                      "Gini Hui Closing": st.column_config.NumberColumn(min_value=0.0, format="%.3f")})
+    rows = res["made"][res["made"]["type"] == "Production"].groupby(["section", "name"], as_index=False)["qty"].sum()
+    rows["RM Cost ₹"] = rows["qty"] * rows["name"].map(res["cost"]).fillna(0.0)
+    rows = rows.rename(columns={"section": "Department", "name": "Item", "qty": "Production"})
+    if st.button("📄 RM Report Excel banayein", key="btn_rm_report"):
+        st.session_state._rm_xl = (memo, rm_report_excel(res, rows))
+    if st.session_state.get("_rm_xl", (None,))[0] == memo:
+        st.download_button("⬇️ RM Report Download (.xlsx)", data=st.session_state._rm_xl[1], file_name=f"THF_RM_Report_{d1}_{d2}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", key="dl_rm_report")
+
+
+# ================= BOL KAR ENTRY (keyboard mic, no AI key) =================
+SAY_UNITS = {"kilo": 1.0, "kilos": 1.0, "kg": 1.0, "kgs": 1.0, "kilogram": 1.0, "किलो": 1.0, "gram": 0.001, "grams": 0.001, "gm": 0.001, "gms": 0.001,
+             "ग्राम": 0.001, "g": 0.001, "litre": 1.0, "liter": 1.0, "ltr": 1.0, "l": 1.0, "लीटर": 1.0, "ml": 0.001, "pcs": 1.0, "pc": 1.0, "piece": 1.0,
+             "pieces": 1.0, "पीस": 1.0, "packet": 1.0, "packets": 1.0, "pac": 1.0, "पैकेट": 1.0, "dozen": 12.0, "darjan": 12.0}
+SAY_WEIGHT = {"kilo", "kilos", "kg", "kgs", "kilogram", "किलो", "gram", "grams", "gm", "gms", "ग्राम", "g", "litre", "liter", "ltr", "l", "लीटर", "ml"}
+SAY_HINDI = {"मैदा": "maida", "चीनी": "sugar", "शक्कर": "sugar", "मक्खन": "butter", "बटर": "butter", "दूध": "milk", "तेल": "oil", "रिफाइंड": "refined",
+             "नमक": "salt", "पनीर": "paneer", "काजू": "cashew", "बादाम": "almond", "पिस्ता": "pista", "घी": "ghee", "आटा": "atta", "क्रीम": "cream",
+             "फ्रेश": "fresh", "यीस्ट": "yeast", "चॉकलेट": "chocolate", "वनीला": "vanilla", "प्रीमिक्स": "premix", "मिल्क": "milk", "ब्रेड": "bread"}
+SAY_FILL = {"hai", "h", "aur", "ka", "ki", "ke", "closing", "opening", "stock", "bacha", "issue", "production", "bana", "bane", "tha", "है", "और"}
+
+
+def say_candidates(text, names):
+    """Best matching names for spoken words: [(name, score)], best first."""
+    words = _tokens(text)
+    flat = _squash(text)
+    out = []
+    for n in names:
+        have = _tokens(n)
+        ratio = difflib.SequenceMatcher(None, flat, _squash(n)).ratio()
+        common = len(words & have) / len(words | have) if words | have else 0.0
+        out.append((n, 1.0 if flat and flat == _squash(n) else max(ratio * 0.95, 0.55 * common + 0.45 * ratio)))
+    return sorted(out, key=lambda t: -t[1])[:3]
+
+
+def parse_spoken(text, rows):
+    """'Butter 12 kilo, Maida 50 kg' -> table rows. rows = [(name, unit)]."""
+    unit_of = dict(rows)
+    text = re.sub(r"(?<=\d),(?=\d{2,3}\b)", "", str(text).translate(str.maketrans("०१२३४५६७८९", "0123456789")))
+    unit_pat = "|".join(sorted(map(re.escape, SAY_UNITS), key=len, reverse=True))
+    pat = re.compile(rf"([^\d,;\n]*[^\W\d_][^\d,;\n]*?)[\s:=\-]*(\d+(?:\.\d+)?)\s*({unit_pat})?(?![^\W\d_])", re.I)
+    found = []
+    for m in pat.finditer(text):
+        said = " ".join(w for w in re.split(r"[\s.:=\-]+", m[1].strip()) if w and w.lower() not in SAY_FILL)
+        if not said:
+            continue
+        said = " ".join(SAY_HINDI.get(w, w) for w in said.split())
+        cand = say_candidates(said, list(unit_of))
+        if not cand:
+            continue
+        (name, score), second = cand[0], (cand[1][1] if len(cand) > 1 else 0.0)
+        u = (m[3] or "").lower()
+        weight_base = unit_of[name].upper() in ("KGS", "KG", "LTR")
+        note = "✅ Sahi" if score >= 0.999 else "🟢 Milta hai" if score >= 0.72 and score - second > 0.06 else "🟡 Pakka karein" if score >= 0.5 else "🔴 Naam nahi mila"
+        if u and (u in SAY_WEIGHT) != weight_base:
+            note = f"🔴 Unit dekhein: sheet mein {unit_of[name]} hai"
+        found.append({"Save": note[0] in "✅🟢", "Aapne kaha": m[0].strip(" ,"), "Naam": name, "Quantity": round(float(m[2]) * SAY_UNITS.get(u, 1.0), 4),
+                      "Unit": unit_of[name], "Jaanch": note})
+    return pd.DataFrame(found, columns=["Save", "Aapne kaha", "Naam", "Quantity", "Unit", "Jaanch"])
+
+
+def save_spoken(df, day_iso, kind, section_of, section):
+    """Returns (saved, repeated names). A name said twice is refused, so nothing is guessed."""
+    rm = st.session_state.rm
+    df = df[df["Save"].fillna(False).astype(bool) & df["Naam"].notna() & pd.to_numeric(df["Quantity"], errors="coerce").notna()]
+    twice = df["Naam"][df["Naam"].duplicated()].unique().tolist()
+    if twice:
+        return 0, twice
+    vals = {n: float(q) for n, q in zip(df["Naam"], df["Quantity"])}
+    if kind in ("Opening", "Gini Hui Closing"):
+        for row in rm["mat"]:
+            if row[1] in vals:
+                row[4 if kind == "Opening" else 5] = vals[row[1]]
+    else:
+        sec = {n: section_of.get(n, section) for n in vals}
+        rm["led"] = [r for r in rm["led"] if not (r[0] == day_iso and r[1] == kind and r[2] in vals and r[4] == sec[r[2]])]
+        rm["led"] += [[day_iso, kind, n, q, sec[n]] for n, q in vals.items()]
+    rm_changed()
+    return len(vals), []
+
+
+def render_spoken_entry(rm, first, last):
+    st.markdown("**🎤 Bol kar entry**: neeche box mein tap karein, phone ke keyboard ka mic dabayein aur bolein.")
+    c1, c2, c3 = st.columns(3)
+    kind = c1.selectbox("Kiski entry?", ["Gini Hui Closing", "Opening"] + RM_TYPES, key="say_kind")
+    day = c2.date_input("Tareekh ", value=min(max(datetime.date.today(), first), last), min_value=first, max_value=last,
+                        key=f"say_day_{rm['month']}", format="DD/MM/YYYY", disabled=kind in ("Gini Hui Closing", "Opening"))
+    secs = list(dict.fromkeys(i[2] for i in rm["items"] if i[2]))
+    section = c3.selectbox("Department ", secs, key="say_sec", disabled=kind != "Issue")
+    text = st.text_area("Bolein ya likhein", key="say_text", height=100, placeholder="Butter salted 12 kilo, Maida 50 kilo, Sugar 25 kilo")
+    is_item = kind in RM_ITEM_TYPES
+    rows = [(i[0], i[3]) for i in rm["items"]] if is_item else [(x[1], x[2]) for x in rm["mat"]]
+    if not text.strip():
+        return
+    df = parse_spoken(text, rows)
+    if df.empty:
+        st.warning("Koi naam aur number samajh nahi aaya. Aise bolein: Maida 50 kilo, Sugar 25 kilo")
+        return
+    digest = f"{abs(hash((text, kind, day.isoformat(), section)))}_{st.session_state.get('rm_ver', 0)}"
+    edited = st.data_editor(df, hide_index=True, width="stretch", key=f"say_grid_{digest}", disabled=["Aapne kaha", "Unit", "Jaanch"], column_config={
+        "Naam": st.column_config.SelectboxColumn(options=[r[0] for r in rows], width="large"),
+        "Quantity": st.column_config.NumberColumn(min_value=0.0, format="%.3f")})
+    st.caption("🟡 aur 🔴 wali line apne aap save nahi hoti. Naam ya quantity theek karke uske aage 'Save' par tick karein.")
+    if st.button("💾 Ye Entry Save Karein", type="primary", key="btn_say_save"):
+        n, twice = save_spoken(edited, day.isoformat(), kind, {i[0]: i[2] for i in rm["items"]} if is_item else {}, section if kind == "Issue" else "")
+        if twice:
+            st.error("Ye naam do baar aaya hai, ek line ka tick hatayein: " + ", ".join(twice))
+        else:
+            st.session_state.flash_msg = ("success", f"✅ {n} entry save ho gayi ({kind}).") if n else ("warning", "Kisi line par tick nahi tha, kuch save nahi hua.")
+            st.rerun()
+
+
+# ================= EXCEL TOOLS: code lagana, professional format, dashboard =================
+@st.cache_data(show_spinner=False, max_entries=6)
+def xl_sheets(data, name):
+    """All sheets as raw rows. Works for .xlsx, .xls and .csv."""
+    if name.lower().endswith(".csv"):
+        return {"CSV": pd.read_csv(io.BytesIO(data), header=None, dtype=object).values.tolist()}
+    try:
+        from python_calamine import CalamineWorkbook
+        wb = CalamineWorkbook.from_filelike(io.BytesIO(data))
+        return {s: wb.get_sheet_by_name(s).to_python(skip_empty_area=False) for s in wb.sheet_names}
+    except ImportError:
+        return {k: v.values.tolist() for k, v in pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=object).items()}
+
+
+def xl_table(rows, header_row):
+    """Rows below header_row as a DataFrame with unique, readable column names."""
+    head, seen, cols = rows[header_row - 1], {}, []
+    for i, h in enumerate(head):
+        c = re.sub(r"\s+", " ", _rm_text(h)) or f"Column {get_column_letter(i + 1)}"
+        seen[c] = seen.get(c, 0) + 1
+        cols.append(c if seen[c] == 1 else f"{c} ({seen[c]})")
+    df = pd.DataFrame([list(r) + [None] * (len(cols) - len(r)) for r in rows[header_row:]], columns=cols)
+    df = df.map(lambda v: None if v is None or (isinstance(v, float) and math.isnan(v)) or (isinstance(v, str) and not v.strip()) else v)
+    df = df.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+    for c in df.columns:
+        vals = df[c].dropna()
+        if len(vals) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            df[c] = pd.to_numeric(df[c])
+        elif any(isinstance(v, str) for v in vals) and any(not isinstance(v, str) for v in vals):
+            df[c] = df[c].map(lambda v: None if v is None else _rm_text(v))
+    return df
+
+
+def guess_header(rows):
+    best, score = 1, -1
+    for i, r in enumerate(rows[:15]):
+        s = len({_rm_text(v).lower() for v in r if isinstance(v, str) and v.strip()})
+        if s > score:
+            best, score = i + 1, s
+    return best
+
+
+def pick_table(label, key):
+    up = st.file_uploader(label, type=["xlsx", "xls", "csv"], key=f"{key}_file")
+    if up is None:
+        return None, ""
+    try:
+        sheets = xl_sheets(up.getvalue(), up.name)
+    except Exception as e:
+        st.error(f"File padhi nahi ja saki: {e}")
+        return None, ""
+    names = [n for n, r in sheets.items() if r]
+    if not names:
+        st.warning("File khali hai.")
+        return None, ""
+    a, b = st.columns([0.65, 0.35])
+    sheet = a.selectbox("Sheet", names, key=f"{key}_sheet_{up.name}")
+    rows = sheets[sheet]
+    head = b.number_input("Heading kis row mein hai?", 1, len(rows), min(guess_header(rows), len(rows)), key=f"{key}_head_{up.name}_{sheet}")
+    df = xl_table(rows, int(head))
+    if df.empty:
+        st.warning("Is sheet mein heading ke neeche data nahi mila.")
+        return None, ""
+    return df, f"{up.name.rsplit('.', 1)[0]} - {sheet}"
+
+
+def _size_free(name):
+    """'SUJI RUSK 250GM' and 'SUJI RUSK' give the same text, so a name with several sizes or codes can be flagged."""
+    t = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", _rm_text(name).lower())
+    t = re.sub(r"\b\d+(\.\d+)?\s*(gms?|g|kgs?|ml|ltr|pcs?|inch)\b|\be/?l\b|\bsfg?\b", " ", t)
+    return _squash(t)
+
+
+def match_codes(target, name_col, source, key_col, take):
+    """Bring columns from source into target by name: exact first, then a near name that is marked for checking."""
+    exact, clash = {}, set()
+    for i, v in enumerate(source[key_col]):
+        k = _squash(_rm_text(v))
+        if not k:
+            continue
+        if k in exact and [source.at[exact[k], c] for c in take] != [source.at[i, c] for c in take]:
+            clash.add(k)
+        exact.setdefault(k, i)
+    groups = {}
+    for i in exact.values():
+        groups.setdefault(_size_free(source.at[i, key_col]), set()).add(tuple(_rm_text(source.at[i, c]) for c in take))
+    clash |= {k for k, i in exact.items() if len(groups[_size_free(source.at[i, key_col])]) > 1}
+    index = [(i, _tokens(_rm_text(source.at[i, key_col])), k) for k, i in exact.items()]
+    memo, picks = {}, []
+    for v in target[name_col]:
+        k = _squash(_rm_text(v))
+        if k not in memo:
+            if not k:
+                memo[k] = (None, "")
+            elif k in exact:
+                memo[k] = (exact[k], "🟡 Isi naam ke aur code bhi hain" if k in clash else "✅ Sahi")
+            else:
+                w, best = _tokens(_rm_text(v)), []
+                for i, t, sk in index:
+                    if w & t:
+                        r_ = difflib.SequenceMatcher(None, k, sk).ratio()
+                        best.append((0.5 * r_ + 0.5 * len(w & t) / len(w | t), i))
+                best.sort(reverse=True)
+                memo[k] = (best[0][1], "🟡 Milta-julta, dekh lein") if best and best[0][0] >= 0.62 else (None, "🔴 Nahi mila")
+        picks.append(memo[k])
+    out = target.copy()
+    for c in take:
+        col = c if c not in out.columns else f"{c} (naya)"
+        out[col] = [source.at[i, c] if i is not None else None for i, _ in picks]
+    out["Kisse milaya"] = [_rm_text(source.at[i, key_col]) if i is not None else "" for i, _ in picks]
+    out["Jaanch"] = [s for _, s in picks]
+    return out
+
+
+def pro_excel(sheets, title):
+    """Professionally formatted workbook: title, header, filters, freeze, stripes and live totals."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    line = Side(style="thin", color="D1D5DB")
+    box = Border(left=line, right=line, top=line, bottom=line)
+    for (name, df), color in zip(sheets.items(), ["1E3A8A", "0F766E", "7C2D12", "4C1D95"] * 5):
+        ws = wb.create_sheet(re.sub(r"[\[\]:*?/\\]", " ", str(name))[:31] or "Sheet")
+        ws.sheet_view.showGridLines = False
+        n = max(len(df.columns), 1)
+        ws.cell(1, 1, title).font = Font(name="Calibri", size=16, bold=True, color="FFFFFF")
+        for c in range(1, n + 1):
+            ws.cell(1, c).fill = PatternFill("solid", fgColor=color)
+        ws.row_dimensions[1].height = 30
+        ws.cell(2, 1, f"{len(df):,} line  |  {datetime.date.today().strftime('%d-%m-%Y')}").font = Font(name="Calibri", size=10, italic=True, color="6B7280")
+        last = 3 + len(df)
+        for ci, col in enumerate(df.columns, 1):
+            h = ws.cell(3, ci, str(col))
+            h.font, h.fill, h.border = Font(name="Calibri", bold=True, color="FFFFFF"), PatternFill("solid", fgColor=color), box
+            h.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            num = pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col])
+            whole = num and bool((df[col].dropna() % 1 == 0).all())
+            wide = len(str(col))
+            for ri, v in enumerate(df[col].tolist(), 4):
+                v = None if v is None or (isinstance(v, float) and math.isnan(v)) or v is pd.NaT else v
+                if isinstance(v, str) and v[:1] in "=+-@":
+                    cell = ws.cell(ri, ci)
+                    cell.value, cell.data_type = v, "s"  # text from a file is never run as a formula
+                else:
+                    cell = ws.cell(ri, ci, v if v is None or isinstance(v, (str, int, float, bool, datetime.date)) else str(v))
+                cell.border, cell.font = box, Font(name="Calibri", size=11)
+                if num:
+                    cell.number_format = "#,##0" if whole else "#,##0.00"
+                elif isinstance(v, datetime.date):
+                    cell.number_format = "dd-mm-yyyy"
+                if ri % 2:
+                    cell.fill = PatternFill("solid", fgColor="F3F4F6")
+                wide = max(wide, min(len(str(v)) if v is not None else 0, 45))
+            ws.column_dimensions[get_column_letter(ci)].width = max(10, wide + 3)
+            low = str(col).lower()
+            total_ok = num and len(df) and not re.search(r"code|rate|price|mrp|cost\s*/|%|s\.?\s*no|year|per\b|costing", low)
+            t = ws.cell(last + 1, ci, f"=SUM({get_column_letter(ci)}4:{get_column_letter(ci)}{last})" if total_ok else ("TOTAL" if ci == 1 else None))
+            t.font, t.fill, t.border = Font(name="Calibri", bold=True), PatternFill("solid", fgColor="DBEAFE"), box
+            if total_ok:
+                t.number_format = "#,##0" if whole else "#,##0.00"
+        ws.row_dimensions[3].height = 32
+        ws.freeze_panes = "B4"
+        ws.auto_filter.ref = f"A3:{get_column_letter(n)}{max(last, 4)}"
+        ws.page_setup.orientation, ws.page_setup.fitToHeight = "landscape", 0
+        ws.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
+        ws.print_title_rows = "3:3"
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+XL_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def render_excel_tools():
+    job = st.radio("Kya karna hai?", ["🔗 Ek sheet se dusri mein code lagana", "🎨 Professional Excel banana", "📊 Kisi bhi Excel ka dashboard"], horizontal=True, key="xt_job")
+    if job.startswith("🔗"):
+        st.caption("Naam milakar code, rate ya koi bhi column laata hai. Jo pakka match nahi hota wo alag dikhata hai, chupchaap nahi bharta.")
+        a, b = st.columns(2)
+        with a:
+            st.markdown("**1️⃣ Jis sheet mein code lagana hai**")
+            tgt, tname = pick_table("File jisme code nahi hai", "xt_a")
+        with b:
+            st.markdown("**2️⃣ Jahan code likha hai**")
+            src, _ = pick_table("Master file (code wali)", "xt_b")
+        if tgt is None or src is None:
+            return
+        ncol = lambda cols: next((i for i, c in enumerate(cols) if re.search(r"name|item|material|description|product", c, re.I) and "code" not in c.lower()), 0)  # noqa: E731
+        c1, c2, c3 = st.columns(3)
+        tc, sc = list(tgt.columns), list(src.columns)
+        name_col = c1.selectbox("Pehli file: naam ka column", tc, index=ncol(tc), key="xt_name")
+        key_col = c2.selectbox("Master file: naam ka column", sc, index=ncol(sc), key="xt_key")
+        rest = [c for c in sc if c != key_col]
+        take = c3.multiselect("Kaunse column laane hain?", rest, default=[c for c in rest if "code" in c.lower()][:1], key="xt_take")
+        if not take:
+            st.info("Kam se kam ek column chunein, jaise Code.")
+            return
+        with st.spinner("Naam milaye ja rahe hain..."):
+            out = match_codes(tgt, name_col, src, key_col, take)
+        cnt = out["Jaanch"].str[0].value_counts()
+        m1, m2, m3 = st.columns(3)
+        m1.metric("✅ Sahi mile", int(cnt.get("✅", 0)))
+        m2.metric("🟡 Aap dekh lein", int(cnt.get("🟡", 0)))
+        m3.metric("🔴 Nahi mile", int(cnt.get("🔴", 0)))
+        view = st.radio("Dikhayein", ["Sab", "🟡 Dekhne wale", "🔴 Nahi mile"], horizontal=True, key="xt_view")
+        st.dataframe(out if view == "Sab" else out[out["Jaanch"].str.startswith(view[0])], hide_index=True, width="stretch", height=420)
+        check = out[out["Jaanch"].str[:1].isin(["🟡", "🔴"])]
+        st.download_button("⬇️ Code lagi hui Excel download", data=pro_excel({"Code Ke Saath": out, "Dekhne Wale": check}, tname), mime=XL_MIME,
+                           file_name="Code_Ke_Saath.xlsx", type="primary", key="xt_dl")
+        return
+    df, name = pick_table("Excel ya CSV file", "xt_c")
+    if df is None:
+        return
+    if job.startswith("🎨"):
+        title = st.text_input("Upar kya heading likhni hai?", value=name, key=f"xt_title_{name}")
+        st.dataframe(df.head(200), hide_index=True, width="stretch", height=360)
+        st.download_button("⬇️ Professional Excel download", data=pro_excel({"Report": df}, title), mime=XL_MIME, file_name="Professional_Report.xlsx", type="primary", key="xt_pro")
+        st.caption("Heading, filter, border, total aur print setting lagi hui nayi file banti hai. Aapki asli file nahi badalti. Purane formula ki jagah unke number aate hain.")
+        return
+    nums = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    cats = [c for c in df.columns if c not in nums and 1 < df[c].nunique() <= max(60, len(df) // 2)]
+    if not nums or not cats:
+        st.warning("Dashboard ke liye kam se kam ek naam wala aur ek number wala column chahiye. Heading ki row upar check karein.")
+        return
+    c1, c2, c3 = st.columns(3)
+    cat = c1.selectbox("Kiske hisaab se?", cats, key=f"xt_cat_{name}")
+    val = c2.selectbox("Kaunsa number?", nums, index=len(nums) - 1, key=f"xt_val_{name}")
+    how = c3.selectbox("Kaise?", ["Total", "Average", "Ginti"], key="xt_how")
+    g = df.dropna(subset=[cat]).groupby(cat)[val]
+    res = (g.sum() if how == "Total" else g.mean() if how == "Average" else g.count()).sort_values(ascending=False).reset_index()
+    rm_cards([(f"{how}: {val}"[:40], f"{(df[val].sum() if how == 'Total' else df[val].mean() if how == 'Average' else df[val].count()):,.2f}".rstrip("0").rstrip("."), f"{len(df):,} line", "#7C3AED,#4C1D95"),
+              (f"Alag {cat}"[:40], f"{df[cat].nunique():,}", "Kitni tarah ke", "#2563EB,#1E40AF"),
+              ("Sabse upar", str(res.iloc[0, 0])[:22], f"{res.iloc[0, 1]:,.2f}", "#059669,#065F46")])
+    top = res.head(15)
+    if HAS_PLOTLY:
+        fig = px.bar(top, y=top[cat].astype(str), x=val, orientation="h", height=max(320, 34 * len(top) + 90), title=f"{cat}: {how} {val} (top {len(top)})", color_discrete_sequence=["#7C3AED"])
+        fig.update_layout(yaxis_autorange="reversed", yaxis_title="", yaxis_type="category")
+        st.plotly_chart(fig, width="stretch")
+    else:
+        st.bar_chart(top.set_index(cat))
+    st.dataframe(res, hide_index=True, width="stretch")
+    st.download_button("⬇️ Summary Excel download", data=pro_excel({"Summary": res, "Poora Data": df}, name), mime=XL_MIME, file_name="Dashboard_Summary.xlsx", type="primary", key="xt_sum")
+
+
 # ----------------- HERO HEADER -----------------
 st.markdown(
     """
@@ -1461,10 +2238,15 @@ with u3:
                 except Exception as ex:
                     st.error(f"Photo OCR Error: {ex}")
 
-if st.session_state.flash_msg:
-    kind, msg = st.session_state.flash_msg
-    (st.success if kind == "success" else st.warning)(msg)
-    st.session_state.flash_msg = None
+if "rm" not in st.session_state:
+    st.session_state.rm = load_store_rm()
+    rm_changed()
+
+with st.container():  # always present, so a message never moves the tabs below and resets them
+    if st.session_state.flash_msg:
+        kind, msg = st.session_state.flash_msg
+        (st.success if kind == "success" else st.warning)(msg)
+        st.session_state.flash_msg = None
 
 st.markdown("---")
 
@@ -1491,8 +2273,8 @@ with g3:
     except Exception as e_xl:
         st.error(f"Excel banane mein error: {e_xl}")
 
-tab_view, tab_edit, tab_plan, tab_rates = st.tabs(
-    ["📖 Recipe Viewer", "✏️ Recipe Edit", "🏭 Production Planner", "💰 Rate List"])
+tab_view, tab_rm, tab_tools, tab_edit, tab_plan, tab_rates = st.tabs(
+    ["📖 Recipe Viewer", "📦 RM Dashboard", "🧰 Excel Tools", "✏️ Recipe Edit", "🏭 Production Planner", "💰 Rate List"])
 
 MONEY = lambda: st.column_config.NumberColumn(format="₹%.2f")  # noqa: E731
 
@@ -1642,6 +2424,14 @@ with tab_view:
         if s["unknown_nutr"]:
             note += " In ingredients ka data nahi mila, isliye average maana gaya: " + ", ".join(s["unknown_nutr"])
         st.caption(note)
+
+# ----------------- TAB: RM DASHBOARD -----------------
+with tab_rm:
+    render_rm_tab()
+
+# ----------------- TAB: EXCEL TOOLS -----------------
+with tab_tools:
+    render_excel_tools()
 
 # ----------------- TAB 2: RECIPE EDIT -----------------
 with tab_edit:

@@ -4,3 +4,4 @@ pandas
 openpyxl
 plotly
 xlrd
+python-calamine
